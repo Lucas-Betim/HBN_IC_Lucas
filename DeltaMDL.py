@@ -67,6 +67,11 @@ def calcular_ganho_mdl_eq4(data, col_classe, col_atributo, estado_i, estado_j):
     n_c_li = ct[estado_i].values
     n_c_lj = ct[estado_j].values
 
+    return fusion_log_likelihood(n_c_li, n_c_lj)
+
+
+def fusion_log_likelihood(n_c_li, n_c_lj):
+    """Perda de LL a partir de contagens ja calculadas por classe."""
     # 3. Totais marginais N(l_i) e N(l_j)
     n_li = n_c_li.sum()
     n_lj = n_c_lj.sum()
@@ -113,7 +118,11 @@ def deltaMDL(model1, model2, data, col_classe, latent_L, estado_i, estado_j):
     difComplex = difThetaS(model1, model2)
     sumprobs = calcular_ganho_mdl_eq4(
         data, col_classe, latent_L, estado_i, estado_j)
-    deltamdl = math.log2(N) * difComplex + sumprobs
+    if N == 0:
+        raise ValueError("Delta MDL requer dados nao vazios.")
+    # Ganho do score BIC/MDL: delta LL + 0.5 * ln(N) * parametros removidos.
+    # Ambos os termos usam logaritmo natural, como get_mdl_pretrained.
+    deltamdl = 0.5 * math.log(N) * difComplex + sumprobs
     return deltamdl
 
 

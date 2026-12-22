@@ -1,11 +1,44 @@
 import numpy as np
 import pandas as pd
+import csv
 
 from pgmpy.models import DiscreteBayesianNetwork
 from pgmpy.factors.discrete import TabularCPD
 
 
 NON_FEATURE_COLUMNS = {"path"}
+
+
+def load_training_data(source, class_column):
+    """Le/valida o treino, sem imputar rotulos e sem aceitar nomes ambiguos."""
+    if isinstance(source, pd.DataFrame):
+        df = source.copy()
+    else:
+        with open(source, encoding="utf-8-sig", newline="") as stream:
+            header = next(csv.reader(stream), [])
+        stripped = [column.strip() for column in header]
+        if len(stripped) != len(set(stripped)):
+            raise ValueError("Nomes de colunas duplicados apos remover espacos.")
+        df = pd.read_csv(source)
+    if any(not isinstance(column, str) for column in df.columns):
+        raise ValueError("Os nomes das colunas devem ser textos.")
+    df.columns = df.columns.str.strip()
+    if df.empty or df.columns.duplicated().any():
+        raise ValueError("Base vazia ou com nomes de colunas duplicados.")
+    if class_column not in df or df[class_column].isna().any():
+        raise ValueError(f"Classe '{class_column}' ausente ou com rotulos vazios.")
+    if df[class_column].nunique() < 2:
+        raise ValueError("Treinamento requer pelo menos duas classes.")
+    usable = drop_non_feature_columns(df)
+    if class_column not in usable or len(usable.columns) < 2:
+        raise ValueError("Nenhum atributo preditivo encontrado.")
+    empty = usable.columns[usable.notna().sum() == 0].tolist()
+    if empty:
+        raise ValueError(f"Colunas inteiramente vazias: {empty}")
+    numeric = usable.select_dtypes(include=[np.number])
+    if np.isinf(numeric.to_numpy(dtype=float, na_value=np.nan)).any():
+        raise ValueError("Valores infinitos nos dados.")
+    return df
 
 
 def drop_non_feature_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -29,6 +62,8 @@ def fit_state_mappings(df: pd.DataFrame) -> dict:
 
     for col in df.columns:
         serie = df[col]
+        if not serie.notna().any():
+            raise ValueError(f"Coluna '{col}' inteiramente vazia.")
         fill_value = serie.mode().iloc[0] if serie.isnull().any() else None
 
         if fill_value is not None:
@@ -38,7 +73,7 @@ def fit_state_mappings(df: pd.DataFrame) -> dict:
             serie.dtype == "object"
             or isinstance(serie.dtype, pd.CategoricalDtype)
         ):
-            values = pd.Categorical(serie).categories.tolist()
+            values = pd.Categorical(serie).remove_unused_categories().categories.tolist()
         else:
             values = sorted(serie.dropna().unique().tolist())
 
@@ -55,7 +90,7 @@ def transform_dataframe_with_state_mappings(
     state_mappings: dict
 ) -> pd.DataFrame:
     """Aplica a um dataframe o mapeamento aprendido no treino."""
-    encoded = pd.DataFrame(index=df.index)
+    encoded = {}
 
     for col in df.columns:
         if col not in state_mappings:
@@ -69,7 +104,7 @@ def transform_dataframe_with_state_mappings(
 
         encoded[col] = serie.map(state_mappings[col]["mapping"])
 
-    return encoded
+    return pd.DataFrame(encoded, index=df.index)
 
 
 def encode_dataframe_for_pgmpy(df: pd.DataFrame) -> pd.DataFrame:
@@ -108,8 +143,7 @@ class HBNBuilder:
 
     def build(self, file: str) -> tuple[DiscreteBayesianNetwork, pd.DataFrame]:
         # 1) Ler CSV
-        df_raw = pd.read_csv(file)
-        df_raw.columns = df_raw.columns.str.strip()
+        df_raw = load_training_data(file, self.class_column)
         
         if self.class_column not in df_raw.columns:
             raise ValueError(
@@ -118,7 +152,9 @@ class HBNBuilder:
             )
 
         # 2) Encode
-        df = encode_dataframe_for_pgmpy(df_raw)
+        df_raw = drop_non_feature_columns(df_raw)
+        self.state_mappings = fit_state_mappings(df_raw)
+        df = transform_dataframe_with_state_mappings(df_raw, self.state_mappings).astype(int)
 
         # 3) Criar rede NB
         bn = DiscreteBayesianNetwork()

@@ -2,8 +2,37 @@ import numpy as np
 import itertools
 import pandas as pd
 
-from DeltaMDL import deltaMDL
+from DeltaMDL import fusion_log_likelihood
 from pgmpy.factors.discrete import TabularCPD
+
+def infer_latent_state_indices(model, data, latent_node):
+    """MAP local nos indices da CPD, condicionando em pai e filhos presentes.
+
+    A busca Langseth insere a nova latente sob a classe e mantem seus filhos
+    (inclusive latentes anteriores) como colunas; esse e o seu Markov blanket.
+    """
+    cpd = model.get_cpds(latent_node)
+    parents = model.get_parents(latent_node)
+    if len(parents) != 1:
+        raise ValueError("Rotulacao local requer uma latente com pai unico.")
+    parent = parents[0]
+    children = model.get_children(latent_node)
+    if any(node not in data for node in [parent, *children]):
+        raise ValueError("Pai e filhos da latente devem estar presentes nos dados.")
+    tiny = np.finfo(float).tiny
+    parent_positions = {state: i for i, state in enumerate(cpd.state_names[parent])}
+    parent_indices = data[parent].map(parent_positions).to_numpy(dtype=int)
+    scores = np.log(np.maximum(cpd.get_values()[:, parent_indices].T, tiny))
+    for child in children:
+        child_cpd = model.get_cpds(child)
+        # Colunas latentes guardam posicoes, inclusive apos nomes de fusoes.
+        if child in model.latents:
+            indices = data[child].to_numpy(dtype=int)
+        else:
+            positions = {state: i for i, state in enumerate(child_cpd.state_names[child])}
+            indices = data[child].map(positions).to_numpy(dtype=int)
+        scores += np.log(np.maximum(child_cpd.get_values()[indices, :], tiny))
+    return scores.argmax(axis=1)
 
 def colapsar_estados_especificos_no(model, node_escolhido, idx_i, idx_j):
     """
@@ -68,6 +97,15 @@ def colapsar_estados_especificos_no(model, node_escolhido, idx_i, idx_j):
     evidencias_card_antigas = cpd_antigo.cardinality[1:].tolist()
 
     valores_atuais = cpd_antigo.get_values()
+    # Mistura ponderada pelas massas marginais do modelo, em vez de 50/50.
+    # Aproximacao: a fusao pode perder dependencia dos filhos com o avo.
+    if len(evidencias_antigas) == 1 and not model.get_parents(evidencias_antigas[0]):
+        prior = model.get_cpds(evidencias_antigas[0]).get_values().reshape(-1)
+        masses = valores_atuais @ prior
+    else:
+        masses = valores_atuais.mean(axis=1)
+    weights = masses[[idx_i, idx_j]]
+    weights = weights / weights.sum() if weights.sum() > 0 else np.array([0.5, 0.5])
 
     linha_colapsada = valores_atuais[idx_i, :] + valores_atuais[idx_j, :]
 
@@ -143,7 +181,7 @@ def colapsar_estados_especificos_no(model, node_escolhido, idx_i, idx_j):
         tensor_i = valores_nd[tuple(fatias_i)]
         tensor_j = valores_nd[tuple(fatias_j)]
 
-        tensor_colapsado = (tensor_i + tensor_j) / 2.0
+        tensor_colapsado = weights[0] * tensor_i + weights[1] * tensor_j
 
         valores_nd = np.delete(
             valores_nd,
@@ -208,29 +246,24 @@ def find_best_mdl_state_pair(
     best_pair = None
     best_delta = float("-inf")
 
+    if df_with_latent.empty:
+        raise ValueError("Delta MDL requer dados nao vazios.")
+    counts = pd.crosstab(df_with_latent[class_var], df_with_latent[latent_node]).reindex(
+        columns=range(latent_cardinality), fill_value=0).to_numpy()
+    parameter_gain = int(np.prod(cpd_latent.cardinality[1:]))
+    for child in model.get_children(latent_node):
+        cpd = model.get_cpds(child)
+        other_cards = [card for variable, card in zip(cpd.variables[1:], cpd.cardinality[1:])
+                       if variable != latent_node]
+        parameter_gain += int((cpd.variable_card - 1) * np.prod(other_cards))
+    penalty_gain = .5 * np.log(len(df_with_latent)) * parameter_gain
+    names = cpd_latent.state_names[latent_node]
     for state_i, state_j in itertools.combinations(range(latent_cardinality), 2):
-        model_colapsado = model.copy()
-
-        model_colapsado, node, li_name, lj_name = colapsar_estados_especificos_no(
-            model_colapsado,
-            latent_node,
-            state_i,
-            state_j
-        )
-
-        delta = deltaMDL(
-            model,
-            model_colapsado,
-            df_with_latent,
-            class_var,
-            latent_node,
-            state_i,
-            state_j
-        )
+        delta = penalty_gain + fusion_log_likelihood(counts[:, state_i], counts[:, state_j])
 
         if delta > best_delta:
             best_delta = delta
-            best_pair = (state_i, state_j, li_name, lj_name)
+            best_pair = (state_i, state_j, names[state_i], names[state_j])
 
     return best_pair, float(best_delta)
 

@@ -67,6 +67,8 @@ class HNB(DiscreteBayesianNetwork):
         return True
 
     def is_tree(self):
+        if not self.nodes() or len(self.edges()) != len(self.nodes()) - 1:
+            return False
         for node in self.nodes():
             if len(self.get_parents(node)) > 1:
                 return False
@@ -86,10 +88,14 @@ class HNB(DiscreteBayesianNetwork):
         builder = HBNBuilder(class_column=class_column, debug=debug)
         bn_nb, df_encoded = builder.build(file)
 
+        self.remove_cpds(*self.cpds)
         self.clear()
+        self.latents = set()
         self.add_nodes_from(bn_nb.nodes())
         self.add_edges_from(bn_nb.edges())
         self.add_cpds(*bn_nb.cpds)
+        self.state_mappings = builder.state_mappings
+        self.class_column = class_column
 
         if debug:
             print("[HNB] Topologia NB carregada a partir do CSV.")
@@ -110,10 +116,22 @@ class HNB(DiscreteBayesianNetwork):
                 return False
         return True
 
-    def change_bn_topology(self, fromnode, toList, hnode, hnode_cardinality=2, debug=True):
+    def change_bn_topology(self, fromnode, toList, hnode, hnode_cardinality=2, debug=True,
+                           max_cpd_bytes=128 * 1024 * 1024):
+        if (hnode in self.nodes() or len(toList) < 2 or len(set(toList)) != len(toList)
+                or fromnode in toList or not isinstance(hnode_cardinality, int)
+                or hnode_cardinality < 2):
+            raise ValueError("Nome latente, filhos ou cardinalidade invalidos.")
+        if any(node not in self.nodes() or self.get_cpds(node) is None for node in toList):
+            raise ValueError("Todos os filhos devem existir e possuir CPDs antes da insercao.")
         fromnode_cpd = self.get_cpds(fromnode)
         if fromnode_cpd is None:
             raise ValueError(f"Nó pai '{fromnode}' não possui CPD definida.")
+        entries = hnode_cardinality * (int(fromnode_cpd.variable_card)
+                   + sum(int(self.get_cpds(node).variable_card) for node in toList))
+        if max_cpd_bytes is not None and entries * 8 > max_cpd_bytes:
+            raise ValueError("CPDs da latente excederiam o limite de memoria. "
+                             "Discretize os atributos ou ajuste max_cpd_bytes explicitamente.")
 
         # garante condição de inserção
         if not self.can_insert_latent(fromnode, toList):

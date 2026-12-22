@@ -1,5 +1,6 @@
 import copy
 import itertools
+import numpy as np
 import pandas as pd
 
 from sklearn.model_selection import train_test_split
@@ -409,18 +410,14 @@ def add_latent_column_from_children(
             values = list(state_spaces[var])
         child_state_spaces.append(values)
 
-    combinations = list(itertools.product(*child_state_spaces))
-    combo_to_state = {combo: idx for idx, combo in enumerate(combinations)}
-
-    def map_row_to_state(row):
-        combo = tuple(row[var] for var in child_vars)
-        if combo not in combo_to_state:
-            raise ValueError(
-                f"Combinação {combo} não pertence ao espaço de estados "
-                f"definido para a latente '{latent_name}'."
-            )
-        return combo_to_state[combo]
-
-    df_tmp[latent_name] = df_tmp.apply(map_row_to_state, axis=1)
+    codes = np.zeros(len(df_tmp), dtype=np.int64)
+    for variable, states in zip(child_vars, child_state_spaces, strict=True):
+        column_codes = pd.Categorical(df_tmp[variable], categories=states).codes
+        if (column_codes < 0).any():
+            raise ValueError(f"Estado fora do espaco definido para '{variable}'.")
+        if len(states) and codes.max(initial=0) > (np.iinfo(np.int64).max - len(states)) // len(states):
+            raise ValueError("Produto de cardinalidades excede int64.")
+        codes = codes * len(states) + column_codes
+    df_tmp[latent_name] = codes
 
     return df_tmp
