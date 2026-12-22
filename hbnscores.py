@@ -27,8 +27,11 @@ def get_mdl_pretrained(model, data):
     for _, instance in data.iterrows():
         # instance.to_dict() contains only observed variables
         prob_instance = model.get_state_probability(instance.to_dict())
-        if prob_instance > 0:
-            log_likelihood += np.log(prob_instance)
+        if not np.isfinite(prob_instance) or prob_instance < 0:
+            raise ValueError("Probabilidade invalida no calculo de MDL.")
+        if prob_instance == 0:
+            return float("-inf")
+        log_likelihood += np.log(prob_instance)
 
     # 2. Calculate Complexity C(G) from existing CPDs
     # This includes both observed and latent nodes
@@ -108,26 +111,34 @@ def compute_cmi_significance(data, X, Y, C):
 
 
 def order_variables_by_cmi_approximation(data, selectecols, classVar):
-    list_of_col_pairs = []
-
-    for i in range(len(selectecols)):
-        for j in range(i + 1, len(selectecols)):
-
-            X = selectecols[i]
-            Y = selectecols[j]
-
-            p_value = compute_cmi_significance(data, X, Y, classVar)
-
-            Q = {
-                "X_var": X,
-                "Y_var": Y,
-                "C_var": classVar,
-                "pval": float(p_value)
-            }
-
-            list_of_col_pairs.append(Q)
-
-    # Ordena pelo menor p-value (mais dependente)
-    list_of_col_pairs.sort(key=lambda x: x['pval'])
-
-    return list_of_col_pairs
+    """Mesma CMI, reutilizando codigos e contagens em vez de agrupar cada par."""
+    if data.empty or data[[classVar, *selectecols]].isna().any().any():
+        raise ValueError("CMI requer dados nao vazios e sem valores ausentes.")
+    codes = {col: pd.factorize(data[col], sort=False)[0] for col in selectecols}
+    cards = {col: int(values.max()) + 1 for col, values in codes.items()}
+    class_codes, classes = pd.factorize(data[classVar], sort=False)
+    groups = [np.flatnonzero(class_codes == index) for index in range(len(classes))]
+    pairs = []
+    for i, x in enumerate(selectecols):
+        for y in selectecols[i + 1:]:
+            cmi = 0.0
+            for indices in groups:
+                cx, cy = codes[x][indices], codes[y][indices]
+                # ponytail: tabela densa ate 1 milhao de celulas; acima, contar so pares vistos.
+                if cards[x] * cards[y] <= 1_000_000:
+                    joint = np.bincount(cx * cards[y] + cy,
+                                        minlength=cards[x] * cards[y]).reshape(cards[x], cards[y])
+                    rows, cols = np.nonzero(joint)
+                    counts = joint[rows, cols]
+                else:
+                    combinations, counts = np.unique(np.column_stack([cx, cy]), axis=0, return_counts=True)
+                    rows, cols = combinations.T
+                nx, ny = np.bincount(cx), np.bincount(cy)
+                cmi += float(np.sum(counts * np.log(
+                    counts * len(indices) / (nx[rows] * ny[cols])
+                ))) / len(data)
+            freedom = len(classes) * (cards[x] - 1) * (cards[y] - 1)
+            pval = float(stats.chi2.sf(max(0., 2 * len(data) * cmi), freedom)) if freedom > 0 else 1.
+            pairs.append({"X_var": x, "Y_var": y, "C_var": classVar, "pval": pval})
+    pairs.sort(key=lambda pair: pair["pval"])
+    return pairs

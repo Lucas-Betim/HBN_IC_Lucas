@@ -13,7 +13,7 @@ MobileNetV2 e VGG16 em quatro conjuntos de imagens.
 
 ## Requisitos
 
-- Python 3.10 ou superior;
+- Python 3.11 ou superior;
 - NumPy;
 - pandas;
 - SciPy;
@@ -154,3 +154,100 @@ grandes e alterações geradas automaticamente.
 
 Antes de uma execução longa, desative temporariamente a suspensão automática
 do Windows. A tela pode ser desligada sem interromper o processamento.
+
+Os relatórios também exportam `modelo_final_*.pkl`, contendo o modelo e os
+mapeamentos aprendidos no treino. Para recarregar um bundle local confiável,
+use `HBNartifacts.load_model_bundle`; `predict_hnb_model` utiliza esses
+mapeamentos automaticamente. Um modelo BIF carregado separadamente exige
+`state_mappings` explícito. Não carregue pickle de fonte desconhecida.
+`save_model_bundle(..., preprocessor=preprocessor_ajustado)` permite incluir
+também o objeto KBins; a predição do bundle recebe então o CSV numérico original.
+
+A retomada valida dados, configuração, código e versões das dependências.
+Checkpoints de outra configuração são rejeitados: use outra saída ou
+`--force` para recalcular. Na validação cruzada, `--force` refaz todos os folds.
+O lote só reconhece conclusão quando `concluido_*.json` confere os hashes
+de todos os artefatos. As versões da avaliação foram atualizadas após as
+correções do NB inicial, MDL, inferência e seeds; resultados antigos precisam
+ser recalculados para comparações com essa versão.
+
+Regressões pequenas: `python -m unittest test_regressions -v`.
+
+Melhorias adicionais: `python -m unittest test_regressions test_melhorias -v`.
+As divisões de avaliação agora usam diretamente a seed solicitada. Estados
+de atributos ausentes no treino são marginalizados na inferência; a classe
+de teste nunca é imputada. Essa mudança de protocolo possui nova versão e
+exige recalcular resultados para comparações com as versões anteriores.
+
+O padrão `Features_BIN_*.csv` seleciona as bases originais e separa as cópias
+`_NUM.csv`. Para incluí-las, use `--include-numeric-variants`; um padrão
+específico como `*_NUM.csv` também permite executá-las separadamente.
+Os executores aceitam `--class-column NOME`. No Gohari, a seleção continua
+por acurácia de treino, identificada como tal no relatório; não é um método
+de cotovelo. São registrados candidatos que falharam e a convergência do
+StepMix. O parâmetro legado `--gohari-em-iter` não controla o ajuste MLE.
+
+`run_batch.py --verify-only` verifica resultados existentes sem treinar.
+O supervisor PowerShell permite `-ListOnly` para listar as 16 entradas,
+`-NoShutdown` para executar sem desligar e `-PythonExe CAMINHO` para definir
+o interpretador. Por padrão, supervisor e BAT preferem `.venv` do projeto.
+
+## Menu interativo
+
+Execute `python Main_menu.py`. As opcoes identificam o protocolo: Langseth
+com holdout/bootstrap, Gohari com CV, lote, CV com KBins e Langseth com CV.
+Para comparar os metodos, use o mesmo protocolo e a mesma configuracao de dados.
+
+- Digite `v` nos campos para voltar ao menu. Valores invalidos sao corrigidos
+  no proprio campo; proporcoes aceitam ponto ou virgula decimal.
+- Na selecao de dados, informe uma pasta ou o caminho do CSV, inclusive entre
+  aspas. Na lista, digite um filtro para pesquisar, ENTER para limpar, ou `0`
+  para trocar a pasta. A classe pode ser escolhida pelo nome ou numero.
+- Antes de treinar, confira base, numero de atributos, distribuicao das classes
+  e parametros. Escolha retomar resultados compativeis, criar uma nova execucao
+  em pasta separada ou recalcular explicitamente. Checkpoints antigos continuam
+  sujeitos a validacao da identidade do experimento.
+- A opcao KBins permite configurar tambem os modelos. Em arquivos com mais de
+  mil atributos, a busca de pares do Langseth pode ser cara; `max_iter=0` avalia
+  somente o NB inicial e deve ser identificado como tal nos resultados.
+
+## EM e inferencia
+
+O EM usa a inicializacao, o M-step e a convergencia do pgmpy, com a etapa E
+vetorizada e normalizacao estavel em log. Mantem o piso de probabilidade de
+`1e-10` por fator da referencia. A implementacao usa a API interna do
+`pgmpy==1.0.0` fixado nas dependencias: execute os testes de equivalencia antes
+de atualizar essa dependencia. Para diagnostico pela API, use
+`ParameterLearner.EM(..., em_backend="reference")` para o motor original.
+
+Arvores com latentes aninhadas usam sum-product em log; DAGs com multiplos
+pais e empates numericos usam eliminacao de variaveis. O caminho anterior para
+arvores estrela e sua politica para probabilidades zero foram preservados.
+
+Suite completa: `python -m unittest test_regressions test_melhorias test_em_menu test_executor_cv -v`.
+Os testes adicionais comparam pesos e CPDs com o EM original, inferencia com a
+referencia exata, underflow, blocos grandes e navegacao do menu.
+
+## Configuracao e diagnostico de convergencia
+
+O menu e os executores de lote/CV usam teto de 6.000 iteracoes do StepMix.
+O ajuste pode encerrar antes, sem alterar as tolerancias ou a selecao pela
+acuracia de treino escolhida pelo professor. Os relatorios distinguem o sinal
+de convergencia do StepMix da confirmacao da melhor inicializacao: atingir
+exatamente o teto nao confirma sua convergencia.
+
+O supervisor aceita `-StepMixMaxIter 6000` e `-OutputDir "nova saida"`.
+Uma saida separada evita misturar configuracoes; checkpoints antigos continuam
+sujeitos a verificacao de compatibilidade. Use `-NoShutdown` para testar sem
+desligar o computador.
+
+Para comparar os dois metodos com as mesmas cinco particoes:
+
+```powershell
+python run_cross_validation.py --methods langseth gohari --n-splits 5 --random-state 42 --kappa 6 --langseth-max-iter 5 --langseth-em-iter 20 --gohari-group-size 6 --components-start 2 --components-end 4 --stepmix-n-init 5 --stepmix-max-iter 6000 --output-dir resultados_cv_5fold_comparavel
+```
+
+`--components-end` e exclusivo: o exemplo avalia dois e tres componentes.
+Os nomes do resumo e do log refletem o numero de folds solicitado.
+As adaptacoes dos artigos e os limites da avaliacao estao em
+[METODOLOGIA.md](METODOLOGIA.md).

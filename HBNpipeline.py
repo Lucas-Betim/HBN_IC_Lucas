@@ -1,26 +1,205 @@
 import copy
+import numpy as np
 import pandas as pd
+from pgmpy.inference import VariableElimination
+from pgmpy.estimators import MaximumLikelihoodEstimator
+from scipy.special import logsumexp
 
 from HNB import HNB
 from HBNLearner import ParameterLearner
 from HBNalgorithm import (
     create_overlapping_subsets,
     select_candidate_latent_variable_v2,
-    get_max_latent_cardinality,
-    add_latent_column_from_children
+    get_max_latent_cardinality
 )
 from HBNstatecollapse import (
     collapse_latent_states_by_mdl,
-    apply_latent_collapse_history
+    infer_latent_state_indices
 )
 from HBNBuilder import (
-    encode_dataframe_for_pgmpy,
     transform_dataframe_with_state_mappings
 )
+
+
+def _cpd_state_positions(cpd, variable: str) -> dict:
+    """Mapeia os nomes de estado de uma CPD para seus indices internos."""
+    state_names = getattr(cpd, "state_names", {}).get(variable)
+    if state_names is None:
+        state_names = range(int(cpd.get_cardinality([variable])[variable]))
+    return {state: index for index, state in enumerate(state_names)}
+
+
+def _predict_latent_tree_class(model, X: pd.DataFrame, class_node: str):
+    """Prediz em HNBs classe -> latente -> atributos sem fator conjunto."""
+    model_nodes = set(model.nodes())
+    observed_nodes = set(X.columns)
+    hidden_nodes = model_nodes - observed_nodes - {class_node}
+
+    if model.get_parents(class_node):
+        return None
+
+    for hidden in hidden_nodes:
+        if model.get_parents(hidden) != [class_node]:
+            return None
+
+    observed_parents = {}
+    for observed in X.columns:
+        parents = model.get_parents(observed)
+        if len(parents) != 1 or parents[0] not in hidden_nodes | {class_node}:
+            return None
+        observed_parents[observed] = parents[0]
+
+    class_cpd = model.get_cpds(class_node)
+    if class_cpd is None:
+        return None
+
+    class_states = list(
+        getattr(class_cpd, "state_names", {}).get(
+            class_node,
+            range(int(class_cpd.variable_card))
+        )
+    )
+    class_probabilities = np.asarray(class_cpd.values, dtype=float).reshape(-1)
+    if len(class_probabilities) != len(class_states):
+        return None
+
+    direct_attributes = [
+        column
+        for column, parent in observed_parents.items()
+        if parent == class_node
+    ]
+    attributes_by_hidden = {
+        hidden: [
+            column
+            for column, parent in observed_parents.items()
+            if parent == hidden
+        ]
+        for hidden in sorted(hidden_nodes)
+    }
+
+    observed_cpds = {}
+    observed_state_positions = {}
+    for column in X.columns:
+        cpd = model.get_cpds(column)
+        if cpd is None or len(cpd.variables) != 2:
+            return None
+        observed_cpds[column] = np.asarray(cpd.values, dtype=float)
+        observed_state_positions[column] = _cpd_state_positions(cpd, column)
+
+    hidden_cpds = {}
+    for hidden in hidden_nodes:
+        cpd = model.get_cpds(hidden)
+        if cpd is None or len(cpd.variables) != 2:
+            return None
+        hidden_cpds[hidden] = np.asarray(cpd.values, dtype=float)
+
+    tiny = np.finfo(float).tiny
+    with np.errstate(divide="ignore"):
+        log_observed_cpds = {column: np.log(values) for column, values in observed_cpds.items()}
+        log_hidden_cpds = {hidden: np.log(values) for hidden, values in hidden_cpds.items()}
+    predictions = []
+    cache = {}
+
+    for row in X.itertuples(index=False, name=None):
+        if row not in cache:
+            values = dict(zip(X.columns, row, strict=True))
+            log_scores = np.log(np.maximum(class_probabilities, tiny))
+
+            for column in direct_attributes:
+                state_index = observed_state_positions[column][values[column]]
+                likelihood = observed_cpds[column][state_index, :]
+                log_scores += np.log(np.maximum(likelihood, tiny))
+
+            for hidden, columns in attributes_by_hidden.items():
+                log_likelihood_by_hidden_state = np.zeros(
+                    hidden_cpds[hidden].shape[0], dtype=float
+                )
+                for column in columns:
+                    state_index = observed_state_positions[column][values[column]]
+                    log_likelihood_by_hidden_state += log_observed_cpds[column][state_index, :]
+
+                marginalized = logsumexp(
+                    log_likelihood_by_hidden_state[:, None]
+                    + log_hidden_cpds[hidden], axis=0
+                )
+                # Preserva a politica anterior para probabilidades exatamente zero;
+                # probabilidades positivas muito pequenas permanecem em log.
+                log_scores += np.where(np.isneginf(marginalized), np.log(tiny), marginalized)
+
+            cache[row] = class_states[int(np.argmax(log_scores))]
+
+        predictions.append(cache[row])
+
+    return predictions
 
 # =========================
 # Setup comum
 # =========================
+
+
+def _predict_tree_class(model, X, class_node):
+    """Sum-product em log para arvores enraizadas na classe, inclusive latentes aninhadas.
+
+    Mantem a inferencia generica em DAGs com multiplos pais e em empates numericos.
+    A rotina estrela anterior continua prioritaria, preservando sua politica de zeros.
+    """
+    nodes = list(model.nodes())
+    if class_node not in nodes or model.get_parents(class_node):
+        return None
+    if any(len(model.get_parents(node)) != 1 for node in nodes if node != class_node):
+        return None
+    children = {node: list(model.get_children(node)) for node in nodes}
+    order = [class_node]
+    for node in order:
+        order.extend(children[node])
+    if len(order) != len(nodes):
+        return None
+    logs, positions, cards = {}, {}, {}
+    with np.errstate(divide="ignore"):
+        for node in nodes:
+            cpd = model.get_cpds(node)
+            expected = [node] + model.get_parents(node)
+            if cpd is None or cpd.variables != expected:
+                return None
+            logs[node] = np.log(np.asarray(cpd.values, dtype=float).reshape(cpd.variable_card, -1))
+            positions[node] = _cpd_state_positions(cpd, node)
+            cards[node] = cpd.variable_card
+    class_states = list(positions[class_node])
+    cache, predictions = {}, []
+    inference = None
+    for row in X.itertuples(index=False, name=None):
+        key = tuple(None if pd.isna(value) else value for value in row)
+        if key not in cache:
+            evidence = {node: value for node, value in zip(X.columns, key) if value is not None}
+            messages = {}
+            for node in reversed(order[1:]):
+                if node in evidence and evidence[node] not in positions[node]:
+                    return None
+                if not children[node]:
+                    messages[node] = (logs[node][positions[node][evidence[node]], :]
+                                      if node in evidence else np.zeros(logs[node].shape[1]))
+                    continue
+                terms = np.zeros(cards[node])
+                for child in children[node]:
+                    terms += messages[child]
+                if node in evidence:
+                    state = positions[node][evidence[node]]
+                    terms[np.arange(cards[node]) != state] = -np.inf
+                messages[node] = logsumexp(logs[node] + terms[:, None], axis=0)
+            scores = logs[class_node][:, 0].copy()
+            for child in children[class_node]:
+                scores += messages[child]
+            # Reproduz a decisao da referencia em evidencias impossiveis ou quase empatadas.
+            best = scores.max()
+            if not np.isfinite(best) or np.count_nonzero(np.isclose(scores, best, rtol=0, atol=1e-12)) > 1:
+                if inference is None:
+                    inference = VariableElimination(model)
+                distribution = inference.query(variables=[class_node], evidence=evidence, show_progress=False)
+                cache[key] = distribution.state_names[class_node][int(np.argmax(distribution.values))]
+            else:
+                cache[key] = class_states[int(np.argmax(scores))]
+        predictions.append(cache[key])
+    return predictions
 
 
 def build_and_train(csv_file: str):
@@ -50,7 +229,9 @@ def predict_hnb_model(
     csv_file: str,
     class_node: str = "class",
     state_mappings: dict | None = None,
-    require_all_rows: bool = False
+    require_all_rows: bool = False,
+    encoded: bool = False,
+    unknown_states: str = "error"
 ) -> tuple[pd.Series, pd.Series]:
     """
     Retorna as classes reais e preditas nas linhas válidas do CSV.
@@ -59,25 +240,26 @@ def predict_hnb_model(
     - codifica o CSV;
     - remove colunas que não existem no modelo;
     - remove linhas com estados não vistos pelo modelo;
-    - evita erro de índice do pgmpy em variáveis com muitos estados.
+    - evita erro de índice do pgmpy em variáveis com muitos estados;
+    - infere somente a classe, sem tentar prever todos os nós latentes.
     """
 
-    df_raw = pd.read_csv(csv_file)
+    if unknown_states not in {"error", "marginalize"}:
+        raise ValueError("unknown_states deve ser 'error' ou 'marginalize'.")
+    df_raw = csv_file.copy() if isinstance(csv_file, pd.DataFrame) else pd.read_csv(csv_file)
     df_raw.columns = df_raw.columns.str.strip()
 
-    if state_mappings is None:
-        df_encoded = encode_dataframe_for_pgmpy(df_raw)
-    else:
-        df_encoded = transform_dataframe_with_state_mappings(
-            df_raw,
-            state_mappings
+    preprocessor = getattr(model, "preprocessor", None)
+    if preprocessor is not None and not encoded:
+        from HBNdiscretization import transform_dataframe_with_kbins
+        df_raw = transform_dataframe_with_kbins(df_raw, preprocessor)
+    if state_mappings is None and not encoded:
+        state_mappings = getattr(model, "state_mappings", None)
+    if state_mappings is None and not encoded:
+        raise ValueError(
+            "Informe os mapeamentos do treino ou carregue o bundle do modelo."
         )
-
-    if state_mappings is None:
-        for col in df_encoded.columns:
-            if df_encoded[col].isnull().any():
-                mode_val = df_encoded[col].mode().iloc[0]
-                df_encoded[col] = df_encoded[col].fillna(mode_val)
+    df_encoded = df_raw if encoded else transform_dataframe_with_state_mappings(df_raw, state_mappings)
 
     if class_node not in df_encoded.columns:
         raise ValueError(f"Coluna de classe '{class_node}' não encontrada.")
@@ -87,6 +269,9 @@ def predict_hnb_model(
 
     model_nodes = set(model.nodes())
 
+    missing = model_nodes - set(getattr(model, "latents", set())) - {class_node} - set(X.columns)
+    if missing:
+        raise ValueError(f"Atributos esperados ausentes: {sorted(missing)}")
     X = X[
         [
             col for col in X.columns
@@ -94,7 +279,9 @@ def predict_hnb_model(
         ]
     ]
 
-    valid_mask = X.notnull().all(axis=1) & y_true.notnull()
+    valid_mask = y_true.notnull()
+    if unknown_states == "error":
+        valid_mask &= X.notnull().all(axis=1)
 
     for col in X.columns:
         cpd = model.get_cpds(col)
@@ -104,9 +291,10 @@ def predict_hnb_model(
 
         max_valid_state = int(cpd.variable_card) - 1
 
-        valid_mask &= X[col].between(0, max_valid_state)
+        valid_mask &= X[col].between(0, max_valid_state) | (
+            X[col].isna() if unknown_states == "marginalize" else False)
 
-    X_valid = X[valid_mask].copy().astype(int)
+    X_valid = X[valid_mask].copy()
     y_valid = y_true[valid_mask].copy().astype(int)
 
     if len(X_valid) == 0:
@@ -122,14 +310,45 @@ def predict_hnb_model(
             "A acurácia não foi calculada para evitar um resultado enviesado."
         )
 
-    predictions = model.predict(X_valid, n_jobs=1)
+    predicted_values = None if X_valid.isna().any().any() else _predict_latent_tree_class(
+        model=model,
+        X=X_valid,
+        class_node=class_node
+    )
 
-    if class_node not in predictions.columns:
-        raise ValueError(
-            f"A predição não retornou a coluna de classe '{class_node}'."
-        )
+    if predicted_values is None:
+        predicted_values = _predict_tree_class(model, X_valid, class_node)
 
-    y_pred = predictions[class_node]
+    if predicted_values is None:
+        inference = VariableElimination(model)
+        prediction_cache = {}
+        predicted_values = []
+
+        for row in X_valid.itertuples(index=False, name=None):
+            key = tuple(None if pd.isna(value) else int(value) for value in row)
+            if key not in prediction_cache:
+                evidence = {
+                    column: int(value)
+                    for column, value in zip(X_valid.columns, row, strict=True)
+                    if pd.notna(value)
+                }
+                class_distribution = inference.query(
+                    variables=[class_node],
+                    evidence=evidence,
+                    show_progress=False
+                )
+                class_states = class_distribution.state_names[class_node]
+                prediction_cache[key] = class_states[
+                    int(np.argmax(class_distribution.values))
+                ]
+            predicted_values.append(prediction_cache[key])
+
+    y_pred = pd.Series(
+        predicted_values,
+        index=X_valid.index,
+        name=class_node,
+        dtype=y_valid.dtype
+    )
 
     if len(X_valid) < len(X):
         print(
@@ -148,7 +367,8 @@ def score_hnb_model_accuracy(
     csv_file: str,
     class_node: str = "class",
     state_mappings: dict | None = None,
-    require_all_rows: bool = False
+    require_all_rows: bool = False,
+    encoded: bool = False
 ) -> float:
     """Calcula a acurácia usando as predições válidas do modelo."""
 
@@ -157,7 +377,8 @@ def score_hnb_model_accuracy(
         csv_file=csv_file,
         class_node=class_node,
         state_mappings=state_mappings,
-        require_all_rows=require_all_rows
+        require_all_rows=require_all_rows,
+        encoded=encoded
     )
     return float((y_pred.values == y_true.values).mean())
 
@@ -245,7 +466,8 @@ def build_candidate_model_with_max_latent(
     class_node: str = "class",
     max_iter_em: int = 20,
     observed_state_names: dict | None = None,
-    latent_state_spaces: dict[str, list] | None = None
+    latent_state_spaces: dict[str, list] | None = None,
+    random_state: int = 42
 ):
     """
     Passo 3.a.iii do artigo:
@@ -293,7 +515,7 @@ def build_candidate_model_with_max_latent(
 
     learner = ParameterLearner(debug=False)
 
-    all_latents = list(h_i.latents)
+    all_latents = sorted(h_i.latents)
 
     h_i_trained, df_final = learner.EM(
         csv_file,
@@ -302,14 +524,14 @@ def build_candidate_model_with_max_latent(
         latent_cardinality=latent_cardinality,
         data=df_subset,
         state_names=observed_state_names,
-        max_iter=max_iter_em
+        max_iter=max_iter_em,
+        seed=random_state
     )
 
-    df_with_latent = add_latent_column_from_children(
-        df_subset=df_subset,
-        child_vars=pair,
-        latent_name=latent_name,
-        state_spaces=latent_state_spaces
+    # Os indices da combinacao cartesiana nao sao os rotulos aprendidos pelo EM.
+    df_with_latent = df_subset.copy()
+    df_with_latent[latent_name] = infer_latent_state_indices(
+        h_i_trained, df_subset, latent_name
     )
 
     h_i_reduced, collapse_history = collapse_latent_states_by_mdl(
@@ -340,7 +562,8 @@ def learn_hnb_classifier(
     max_iter: int | None = None,
     max_iter_em: int = 20,
     debug: bool = True,
-    progress_label: str | None = None
+    progress_label: str | None = None,
+    random_state: int = 42
 ):
     """
     Implementa o loop principal do Algoritmo 3:
@@ -359,6 +582,8 @@ def learn_hnb_classifier(
       - histórico das iterações
     """
 
+    if kappa < 2 or max_iter_em < 1 or (max_iter is not None and max_iter < 0):
+        raise ValueError("kappa >= 2, max_iter >= 0 e max_iter_em >= 1 sao obrigatorios.")
     # H0: modelo NB inicial
     current_model = HNB()
     df_encoded = current_model.create_network_topology_from_data(
@@ -367,6 +592,10 @@ def learn_hnb_classifier(
         debug=False
     )
     current_df = df_encoded.fillna(0).astype(int).copy()
+    cpds = MaximumLikelihoodEstimator(current_model, df_encoded).get_parameters(n_jobs=1)
+    current_model.remove_cpds(*current_model.cpds)
+    current_model.add_cpds(*cpds)
+    current_model.random_state = random_state
     observed_state_names = {
         col: sorted(df_encoded[col].dropna().unique().tolist())
         for col in df_encoded.columns
@@ -374,8 +603,9 @@ def learn_hnb_classifier(
 
     current_score = score_hnb_model_accuracy(
         model=current_model,
-        csv_file=csv_file,
-        class_node=class_node
+        csv_file=df_encoded,
+        class_node=class_node,
+        encoded=True
     )
 
     initial_score = current_score
@@ -395,10 +625,10 @@ def learn_hnb_classifier(
         subsets, subset_indices = create_overlapping_subsets(
             current_df,
             kappa=kappa,
-            random_state=42 + k,
+            random_state=random_state + k,
             debug=False
         )
-        candidate_latents = []
+        best_candidate = None
 
         for i, subset in enumerate(subsets, start=1):
             if progress_label is not None:
@@ -436,13 +666,15 @@ def learn_hnb_classifier(
                 class_node=class_node,
                 max_iter_em=max_iter_em,
                 observed_state_names=observed_state_names,
-                latent_state_spaces=latent_state_spaces
+                latent_state_spaces=latent_state_spaces,
+                random_state=random_state + k * kappa + i
             )
 
             score = score_hnb_model_accuracy(
                 model=h_i_reduced,
-                csv_file=csv_file,
-                class_node=class_node
+                csv_file=df_encoded,
+                class_node=class_node,
+                encoded=True
             )
 
             cand["iteration"] = k
@@ -452,22 +684,15 @@ def learn_hnb_classifier(
             cand["collapse_history"] = collapse_history
             cand["model"] = h_i_reduced
             cand["score"] = float(score)
-            cand["df_with_latent"] = df_with_latent
-            cand["latent_state_spaces"] = latent_state_spaces
+            if best_candidate is None or cand["score"] > best_candidate["score"]:
+                best_candidate = cand
 
-            candidate_latents.append(cand)
-
-        if len(candidate_latents) == 0:
+        if best_candidate is None:
             if debug:
                 print(f"[Iteração {k}] Nenhum candidato encontrado. Parando.")
             break
 
         # Passo 3.b: H' = arg max Score(H(i) | DN)
-        best_candidate = max(
-            candidate_latents,
-            key=lambda cand: cand["score"]
-        )
-
         best_score = best_candidate["score"]
 
         if debug:
@@ -489,16 +714,8 @@ def learn_hnb_classifier(
             # Mantém todas as linhas de D_N entre as iterações. O subconjunto
             # vencedor serve para construir o candidato, não para substituir
             # a base completa usada na iteração seguinte.
-            current_df = add_latent_column_from_children(
-                df_subset=current_df,
-                child_vars=best_candidate["pair"],
-                latent_name=best_candidate["latent_name"],
-                state_spaces=best_candidate["latent_state_spaces"]
-            )
-            current_df = apply_latent_collapse_history(
-                df_with_latent=current_df,
-                latent_node=best_candidate["latent_name"],
-                collapse_history=best_candidate["collapse_history"]
+            current_df[best_candidate["latent_name"]] = infer_latent_state_indices(
+                current_model, current_df, best_candidate["latent_name"]
             )
 
             history.append({

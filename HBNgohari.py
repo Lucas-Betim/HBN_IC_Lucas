@@ -1,10 +1,14 @@
 import pandas as pd
 from stepmix.stepmix import StepMix
-from HBNBuilder import encode_dataframe_for_pgmpy
+from HBNBuilder import encode_dataframe_for_pgmpy, fit_state_mappings, drop_non_feature_columns
+from HBNBuilder import load_training_data
+from HBNartifacts import atomic_csv
+from HBNreport import export_model_artifacts, complete_report
 import numpy as np
+import warnings
 from pgmpy.factors.discrete import TabularCPD
+from pgmpy.estimators import MaximumLikelihoodEstimator
 from HNB import HNB
-from HBNLearner import ParameterLearner
 from HBNpipeline import score_hnb_model_accuracy
 
 
@@ -54,6 +58,15 @@ def split_attributes_into_groups(
     return groups
 
 
+def stepmix_convergence_diagnostic(stepmix, latent_name, limit):
+    """converged_ pode vir de outra inicializacao; n_iter_ pertence a melhor."""
+    converged = bool(getattr(stepmix, "converged_", False))
+    iterations = int(getattr(stepmix, "n_iter_", 0))
+    return {"latent": latent_name, "converged": converged, "iterations": iterations,
+            "best_at_limit": iterations >= limit,
+            "convergence_confirmed": converged and 0 < iterations < limit}
+
+
 def create_gohari_latent_variables_with_stepmix(
     csv_file: str,
     class_column: str = "class",
@@ -65,8 +78,9 @@ def create_gohari_latent_variables_with_stepmix(
     stepmix_max_iter: int = 1000,
     debug: bool = True
 ):
-    df_raw = pd.read_csv(csv_file)
-    df_raw.columns = df_raw.columns.str.strip()
+    if group_size < 2 or n_components < 2 or n_init < 1 or stepmix_max_iter < 1:
+        raise ValueError("group_size/componentes >= 2 e iteracoes/inicializacoes >= 1 sao obrigatorios.")
+    df_raw = load_training_data(csv_file, class_column)
 
     if class_column not in df_raw.columns:
         raise ValueError(
@@ -101,7 +115,9 @@ def create_gohari_latent_variables_with_stepmix(
     )
 
     df_with_latents = df_encoded.copy()
+    df_with_latents.attrs["state_mappings"] = fit_state_mappings(drop_non_feature_columns(df_raw))
     latent_groups = {}
+    diagnostics = []
 
     lv_count = 1
 
@@ -128,6 +144,7 @@ def create_gohari_latent_variables_with_stepmix(
         )
 
         stepmix.fit(X_group)
+        diagnostics.append(stepmix_convergence_diagnostic(stepmix, latent_name, stepmix_max_iter))
 
         latent_states = stepmix.predict(X_group)
 
@@ -146,6 +163,7 @@ def create_gohari_latent_variables_with_stepmix(
                 f"com grupo={group} | n_components={n_components}"
             )
 
+    df_with_latents.attrs["stepmix_diagnostics"] = diagnostics
     return df_with_latents, latent_groups
 
 
@@ -155,22 +173,14 @@ def build_gohari_hnb_structure(
     class_column: str = "class",
     debug: bool = True
 ):
-    def get_cardinality_from_data(df: pd.DataFrame, col: str) -> int:
-        values = df[col].dropna().astype(int)
-
-        if len(values) == 0:
-            raise ValueError(
-                f"Coluna '{col}' não possui valores válidos."
-            )
-
-        return int(values.max()) + 1
-
     if class_column not in df_with_latents.columns:
         raise ValueError(
             f"Coluna de classe '{class_column}' não encontrada no dataframe."
         )
 
     hbn = HNB()
+    hbn.state_mappings = df_with_latents.attrs.get("state_mappings")
+    hbn.class_column = class_column
 
     latent_nodes = list(latent_groups.keys())
 
@@ -306,7 +316,7 @@ def build_gohari_hnb_structure(
     return hbn, latent_nodes
 
 
-def train_gohari_hnb_with_em(
+def train_gohari_hnb_with_mle(
     hbn,
     df_with_latents: pd.DataFrame,
     latent_nodes: list[str],
@@ -314,43 +324,52 @@ def train_gohari_hnb_with_em(
     debug: bool = True
 ):
     """
-    Treina a HBN Gohari.
+    Treina os parametros da HBN Gohari.
 
     No método Gohari com StepMix, as variáveis LV_i já foram estimadas
     e estão presentes no dataframe. Então, durante o treinamento dos
-    parâmetros, tratamos as LV_i como observadas para evitar que o pgmpy
-    tente inferi-las novamente como ocultas.
+    parâmetros, tratamos as LV_i como observadas. Assim, maxima
+    verossimilhanca substitui o EM iterativo sem mudar a estimativa final.
 
     Depois do treinamento, restauramos hbn.latents para manter a semântica
     HNB do modelo.
     """
 
-    learner = ParameterLearner(debug=debug)
+    _ = max_iter  # Mantido na assinatura por compatibilidade com os chamadores.
 
-    # Guarda as latentes originais
+    # As latentes produzidas pelo StepMix ja sao colunas observadas. Nesse
+    # caso, EM e desnecessario: maxima verossimilhanca fornece diretamente
+    # as mesmas estimativas das tabelas condicionais.
     original_latents = set(hbn.latents)
+    df_final = df_with_latents.copy()
+    for column in df_final.columns:
+        if df_final[column].isnull().any():
+            df_final[column] = df_final[column].fillna(
+                df_final[column].mode().iloc[0]
+            )
+    df_final = df_final.astype(int)
 
-    # IMPORTANTE:
-    # Para o treinamento, as LV_i criadas pelo StepMix serão tratadas como observadas
     hbn.latents = set()
+    try:
+        estimator = MaximumLikelihoodEstimator(hbn, df_final)
+        estimated_cpds = estimator.get_parameters(n_jobs=1)
+        hbn.remove_cpds(*hbn.cpds)
+        hbn.add_cpds(*estimated_cpds)
+    finally:
+        hbn.latents = original_latents
 
-    hbn_trained, df_final = learner.EM(
-        file="",
-        bn=hbn,
-        latent_nodes=[],
-        data=df_with_latents,
-        max_iter=max_iter
-    )
-
-    # Restaura as latentes depois do treinamento
-    hbn_trained.latents = original_latents
+    hbn_trained = hbn
 
     if debug:
-        print("\n[Gohari-EM] Treinamento concluído.")
+        print("\n[Gohari-MLE] Treinamento concluído.")
         print("CPDs treinadas:", [cpd.variable for cpd in hbn_trained.cpds])
         print("Latentes restauradas:", list(hbn_trained.latents))
 
     return hbn_trained, df_final
+
+
+# Compatibilidade de API: os rotulos StepMix sao fixos; nao e um novo EM oculto.
+train_gohari_hnb_with_em = train_gohari_hnb_with_mle
 
 
 def run_gohari_once(
@@ -392,13 +411,14 @@ def run_gohari_once(
         debug=debug
     )
 
-    hbn_gohari_trained, df_final = train_gohari_hnb_with_em(
+    hbn_gohari_trained, df_final = train_gohari_hnb_with_mle(
         hbn=hbn_gohari,
         df_with_latents=df_gohari,
         latent_nodes=latent_nodes,
         max_iter=max_iter_em,
         debug=debug
     )
+    hbn_gohari_trained.random_state = random_state
 
     score = score_hnb_model_accuracy(
         model=hbn_gohari_trained,
@@ -418,11 +438,12 @@ def run_gohari_once(
         "model": hbn_gohari_trained,
         "df_final": df_final
     }
+    result["stepmix_diagnostics"] = df_gohari.attrs.get("stepmix_diagnostics", [])
 
     return result
 
 
-def gohari_elbow_accuracy(
+def select_gohari_components(
     csv_file: str,
     class_column: str = "class",
     group_size: int = 2,
@@ -433,9 +454,16 @@ def gohari_elbow_accuracy(
     n_init: int = 1,
     stepmix_max_iter: int = 1000,
     debug: bool = True,
-    save_elbow_csv: bool = True
+    save_elbow_csv: bool = True,
+    retain_models: bool = True
 ):
     results = []
+    failures = []
+    best_result = None
+    data = load_training_data(csv_file, class_column)
+    components_range = tuple(components_range)
+    if not components_range or min(components_range) < 2:
+        raise ValueError("A faixa de componentes deve conter valores >= 2.")
 
     for n_components in components_range:
         if debug:
@@ -445,7 +473,7 @@ def gohari_elbow_accuracy(
 
         try:
             result = run_gohari_once(
-                csv_file=csv_file,
+                csv_file=data,
                 class_column=class_column,
                 group_size=group_size,
                 n_components=n_components,
@@ -457,7 +485,10 @@ def gohari_elbow_accuracy(
                 debug=debug
             )
 
-            results.append(result)
+            if best_result is None or result["score"] > best_result["score"]:
+                best_result = result
+            results.append(result if retain_models else
+                           {key: value for key, value in result.items() if key not in {"model", "df_final"}})
 
             if debug:
                 print(
@@ -466,6 +497,9 @@ def gohari_elbow_accuracy(
                 )
 
         except ValueError as e:
+            failures.append({"n_components": n_components, "group_size": group_size,
+                             "status": "failed", "message": f"{type(e).__name__}: {e}"})
+            warnings.warn(f"Candidato Gohari {n_components} falhou: {e}", RuntimeWarning)
             if debug:
                 print(
                     f"[GOHARI-ELBOW] n_components={n_components} ignorado. "
@@ -477,24 +511,34 @@ def gohari_elbow_accuracy(
         raise ValueError(
             "Nenhum modelo Gohari válido foi encontrado no elbow.")
 
-    best_result = max(results, key=lambda r: r["score"])
-
     resumo = pd.DataFrame([
         {
             "n_components": r["n_components"],
             "group_size": r["group_size"],
             "score": r["score"],
-            "num_latents": r["num_latents"]
+            "num_latents": r["num_latents"],
+            "status": "ok", "selection_metric": "training_accuracy",
+            "training": "MLE_fixed_latent_labels",
+            "converged": all(item["converged"] for item in r["stepmix_diagnostics"]),
+            "convergence_confirmed": all(item["convergence_confirmed"] for item in r["stepmix_diagnostics"]),
+            "best_at_limit": any(item["best_at_limit"] for item in r["stepmix_diagnostics"]),
+            "best_iterations_max": max((item["iterations"] for item in r["stepmix_diagnostics"]), default=0),
+            "message": ""
         }
         for r in results
     ])
+    if failures:
+        resumo = pd.concat([resumo, pd.DataFrame(failures)], ignore_index=True)
 
     if save_elbow_csv:
         resumo.to_csv("resultado_gohari_elbow.csv", index=False)
 
     return results, best_result, resumo
 
-from pgmpy.readwrite import BIFWriter
+
+# Nome legado; o procedimento seleciona por acuracia de treino, nao por cotovelo.
+gohari_elbow_accuracy = select_gohari_components
+
 def gerar_relatorios_gohari(
     best_result: dict,
     resumo: pd.DataFrame,
@@ -512,6 +556,7 @@ def gerar_relatorios_gohari(
     model = best_result["model"]
 
     resultado = {
+        "class_column": getattr(model, "class_column", None),
         "melhor_n_components": best_result["n_components"],
         "group_size": best_result["group_size"],
         "score_final": best_result["score"],
@@ -528,7 +573,8 @@ def gerar_relatorios_gohari(
             "desvio_padrao_acuracia_bootstrap": bootstrap_result["accuracy_std"],
             "numero_repeticoes_bootstrap": bootstrap_result["n_bootstrap"],
             "proporcao_teste": bootstrap_result["test_size"],
-            "numero_amostras_teste": bootstrap_result["n_test"]
+            "numero_amostras_teste": bootstrap_result["n_test"],
+            "seed_divisao": bootstrap_result["split_random_state"]
         })
 
     if run_config is not None:
@@ -540,23 +586,26 @@ def gerar_relatorios_gohari(
     arquivo_historico = f"historico_{output_prefix}_elbow.csv"
     arquivo_bif = f"modelo_final_{output_prefix}.bif"
 
-    df_resultado.to_csv(arquivo_resultado, index=False)
-    resumo.to_csv(arquivo_historico, index=False)
+    atomic_csv(df_resultado, arquivo_resultado)
+    atomic_csv(resumo, arquivo_historico)
 
     arquivo_bootstrap = None
     if bootstrap_result is not None:
         arquivo_bootstrap = f"bootstrap_{output_prefix}.csv"
-        bootstrap_result["bootstrap_results"].to_csv(
-            arquivo_bootstrap, index=False
-        )
+        atomic_csv(bootstrap_result["bootstrap_results"], arquivo_bootstrap)
 
-    writer = BIFWriter(model)
-    writer.write_bif(arquivo_bif)
+    arquivo_bif, arquivo_bundle = export_model_artifacts(model, output_prefix, run_config)
+    files = [arquivo_resultado, arquivo_historico, arquivo_bif, arquivo_bundle]
+    if arquivo_bootstrap:
+        files.append(arquivo_bootstrap)
+    manifest = complete_report(output_prefix, files, run_config)
 
     return {
         "resultado_csv": arquivo_resultado,
         "historico_csv": arquivo_historico,
         "bootstrap_csv": arquivo_bootstrap,
         "avaliacao_csv": arquivo_bootstrap,
-        "modelo_bif": arquivo_bif
+        "modelo_bif": arquivo_bif,
+        "modelo_bundle": arquivo_bundle,
+        "manifesto": manifest
     }

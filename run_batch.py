@@ -17,7 +17,8 @@ import pandas as pd
 from HBNgohari import gohari_elbow_accuracy, gerar_relatorios_gohari
 from HBNpipeline import learn_hnb_classifier
 from HBNreport import gerar_relatorios_hbn
-from HBNutils import detect_class_column
+from HBNutils import detect_class_column, Tee, list_dataset_files
+from HBNartifacts import experiment_id, manifest_matches
 from HBNvalidation import (
     GOHARI_BOOTSTRAP_VERSION,
     LANGSETH_BOOTSTRAP_VERSION,
@@ -39,24 +40,6 @@ PROGRESS_COLUMNS = (
 )
 
 
-class Tee:
-    """Escreve simultaneamente no terminal e no arquivo de log."""
-
-    def __init__(self, *streams):
-        self.streams = streams
-
-    def write(self, text):
-        for stream in self.streams:
-            stream.write(text)
-            stream.flush()
-        return len(text)
-
-    def flush(self):
-        for stream in self.streams:
-            stream.flush()
-
-    def isatty(self):
-        return False
 
 
 @contextmanager
@@ -75,9 +58,20 @@ def result_is_complete(
     base_name: str,
     test_size: float = 0.20,
     bootstrap_repetitions: int = 1000,
-    expected_model_config: dict | None = None
+    expected_model_config: dict | None = None,
+    expected_experiment_id: str | None = None
 ) -> bool:
     result_file = result_dir / f"resultado_{method}_{base_name}.csv"
+    prefix = f"{method}_{base_name}"
+    history_suffix = "_elbow" if method == "gohari" else ""
+    expected_files = [result_file, result_dir / f"historico_{prefix}{history_suffix}.csv",
+                      result_dir / f"bootstrap_{prefix}.csv",
+                      result_dir / f"modelo_final_{prefix}.bif",
+                      result_dir / f"modelo_final_{prefix}.pkl"]
+    if expected_experiment_id is None or not manifest_matches(
+        result_dir / f"concluido_{prefix}.json", expected_experiment_id, expected_files
+    ):
+        return False
     if not result_file.exists():
         return False
 
@@ -144,17 +138,9 @@ def run_langseth(
     kappa: int,
     max_iter: int,
     max_iter_em: int,
-    verbose_models: bool
+    verbose_models: bool,
+    run_id: str | None = None
 ) -> dict:
-    final_model, initial_score, final_score, history = learn_hnb_classifier(
-        csv_file=str(csv_file),
-        class_node=class_column,
-        kappa=kappa,
-        max_iter=max_iter,
-        max_iter_em=max_iter_em,
-        debug=verbose_models
-    )
-
     bootstrap_result = bootstrap_langseth_accuracy(
         csv_file=str(csv_file),
         class_column=class_column,
@@ -167,6 +153,16 @@ def run_langseth(
         debug=True
     )
 
+    final_model, initial_score, final_score, history = learn_hnb_classifier(
+        csv_file=str(csv_file),
+        class_node=class_column,
+        kappa=kappa,
+        max_iter=max_iter,
+        max_iter_em=max_iter_em,
+        debug=verbose_models
+    )
+
+
     with working_directory(result_dir):
         gerar_relatorios_hbn(
             model=final_model,
@@ -176,6 +172,7 @@ def run_langseth(
             output_prefix=f"langseth_{base_name}",
             bootstrap_result=bootstrap_result,
             run_config={
+                "experiment_id": run_id,
                 "config_kappa": kappa,
                 "config_langseth_max_iter": max_iter,
                 "config_langseth_em_iter": max_iter_em
@@ -198,23 +195,10 @@ def run_gohari(
     max_iter_em: int,
     stepmix_n_init: int,
     stepmix_max_iter: int,
-    verbose_models: bool
+    verbose_models: bool,
+    run_id: str | None = None
 ) -> dict:
     component_values = range(components_start, components_end)
-
-    results, best_result, summary = gohari_elbow_accuracy(
-        csv_file=str(csv_file),
-        class_column=class_column,
-        group_size=group_size,
-        components_range=component_values,
-        measurement="categorical",
-        max_iter_em=max_iter_em,
-        random_state=42,
-        n_init=stepmix_n_init,
-        stepmix_max_iter=stepmix_max_iter,
-        debug=verbose_models,
-        save_elbow_csv=False
-    )
 
     bootstrap_result = bootstrap_gohari_accuracy(
         csv_file=str(csv_file),
@@ -231,6 +215,22 @@ def run_gohari(
         debug=True
     )
 
+    results, best_result, summary = gohari_elbow_accuracy(
+        csv_file=str(csv_file),
+        class_column=class_column,
+        group_size=group_size,
+        components_range=component_values,
+        measurement="categorical",
+        max_iter_em=max_iter_em,
+        random_state=42,
+        n_init=stepmix_n_init,
+        stepmix_max_iter=stepmix_max_iter,
+        debug=verbose_models,
+        save_elbow_csv=False,
+        retain_models=False
+    )
+
+
     with working_directory(result_dir):
         gerar_relatorios_gohari(
             best_result=best_result,
@@ -238,6 +238,7 @@ def run_gohari(
             output_prefix=f"gohari_{base_name}",
             bootstrap_result=bootstrap_result,
             run_config={
+                "experiment_id": run_id,
                 "config_gohari_group_size": group_size,
                 "config_components_start": components_start,
                 "config_components_end_exclusivo": components_end,
@@ -266,14 +267,17 @@ def run_batch(
     components_end: int = 4,
     gohari_em_iter: int = 10,
     stepmix_n_init: int = 5,
-    stepmix_max_iter: int = 1000,
-    verbose_models: bool = False
+    stepmix_max_iter: int = 6000,
+    verbose_models: bool = False,
+    include_numeric_variants: bool = False,
+    class_column: str | None = None,
+    verify_only: bool = False
 ) -> dict:
     bases_dir = Path(bases_dir).resolve()
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     progress_file = output_dir / "progresso_execucao_lote.csv"
-    csv_files = sorted(bases_dir.glob(pattern))
+    csv_files = list_dataset_files(bases_dir, pattern, include_numeric_variants)
 
     if not csv_files:
         raise FileNotFoundError(
@@ -295,6 +299,8 @@ def run_batch(
         raise ValueError("stepmix_n_init deve ser pelo menos 1.")
     if stepmix_max_iter < 1:
         raise ValueError("stepmix_max_iter deve ser pelo menos 1.")
+    if kappa < 2 or langseth_max_iter < 0 or langseth_em_iter < 1 or gohari_group_size < 2 or components_start < 2:
+        raise ValueError("Parametros de treinamento invalidos.")
 
     totals = {"completed": 0, "failed": 0, "skipped": 0}
     jobs = [(csv_file, method) for csv_file in csv_files for method in methods]
@@ -335,36 +341,36 @@ def run_batch(
                 "config_stepmix_max_iter": stepmix_max_iter
             }
 
-        if resume and result_is_complete(
-            result_dir,
-            method,
-            base_name,
-            test_size,
-            bootstrap_repetitions,
-            model_config
-        ):
-            print("Resultado completo já encontrado. Tarefa ignorada.")
-            totals["skipped"] += 1
-            append_progress(progress_file, {
-                "timestamp": datetime.now().isoformat(timespec="seconds"),
-                "base": base_name,
-                "method": method,
-                "status": "ignorado",
-                "message": "Resultado completo já existente."
-            })
-            continue
-
         started_at = time.monotonic()
 
         try:
+            run_id = experiment_id(csv_file, method=method, test_size=test_size,
+                                   bootstrap_repetitions=bootstrap_repetitions,
+                                   random_state=42, **model_config,
+                                   **({"class_column": class_column} if class_column else {}))
+            if (resume or verify_only) and result_is_complete(
+                result_dir, method, base_name, test_size,
+                bootstrap_repetitions, model_config, run_id
+            ):
+                print("Resultado completo já encontrado. Tarefa ignorada.")
+                totals["skipped"] += 1
+                append_progress(progress_file, {
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    "base": base_name, "method": method, "status": "ignorado",
+                    "message": "Resultado completo já existente."
+                })
+                continue
+            if verify_only:
+                raise ValueError(f"Artefatos incompletos ou incompativeis: {base_name}/{method}")
             raw_data = pd.read_csv(csv_file)
             raw_data.columns = raw_data.columns.str.strip()
-            class_column = detect_class_column(raw_data)
+            selected_class = class_column or detect_class_column(raw_data)
+            print(f"Classe-alvo: {selected_class}")
 
             if method == "langseth":
                 bootstrap_result = run_langseth(
                     csv_file=csv_file,
-                    class_column=class_column,
+                    class_column=selected_class,
                     base_name=base_name,
                     result_dir=result_dir,
                     test_size=test_size,
@@ -372,12 +378,13 @@ def run_batch(
                     kappa=kappa,
                     max_iter=langseth_max_iter,
                     max_iter_em=langseth_em_iter,
-                    verbose_models=verbose_models
+                    verbose_models=verbose_models,
+                    run_id=run_id
                 )
             else:
                 bootstrap_result = run_gohari(
                     csv_file=csv_file,
-                    class_column=class_column,
+                    class_column=selected_class,
                     base_name=base_name,
                     result_dir=result_dir,
                     test_size=test_size,
@@ -388,7 +395,8 @@ def run_batch(
                     max_iter_em=gohari_em_iter,
                     stepmix_n_init=stepmix_n_init,
                     stepmix_max_iter=stepmix_max_iter,
-                    verbose_models=verbose_models
+                    verbose_models=verbose_models,
+                    run_id=run_id
                 )
 
             duration = time.monotonic() - started_at
@@ -462,10 +470,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gohari-group-size", type=int, default=6)
     parser.add_argument("--components-start", type=int, default=2)
     parser.add_argument("--components-end", type=int, default=4)
-    parser.add_argument("--gohari-em-iter", type=int, default=10)
+    parser.add_argument("--gohari-em-iter", type=int, default=10,
+                        help="Legado: sem efeito, o ajuste com rotulos fixos usa MLE.")
     parser.add_argument("--stepmix-n-init", type=int, default=5)
-    parser.add_argument("--stepmix-max-iter", type=int, default=1000)
+    parser.add_argument("--stepmix-max-iter", type=int, default=6000)
     parser.add_argument("--verbose-models", action="store_true")
+    parser.add_argument("--include-numeric-variants", action="store_true")
+    parser.add_argument("--class-column")
+    parser.add_argument("--verify-only", action="store_true", help="Confere artefatos sem treinar modelos.")
     return parser
 
 
@@ -500,7 +512,10 @@ def main() -> int:
                 gohari_em_iter=args.gohari_em_iter,
                 stepmix_n_init=args.stepmix_n_init,
                 stepmix_max_iter=args.stepmix_max_iter,
-                verbose_models=args.verbose_models
+                verbose_models=args.verbose_models,
+                include_numeric_variants=args.include_numeric_variants,
+                class_column=args.class_column,
+                verify_only=args.verify_only
             )
             print(
                 f"Fim: {datetime.now().isoformat(timespec='seconds')}"
